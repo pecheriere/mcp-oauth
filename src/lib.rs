@@ -2173,8 +2173,99 @@ fn error_page(app_name: &str, message: &str) -> String {
 )]
 mod tests {
     use super::*;
+    use axum::body::Body;
     use axum::routing::get as get_route;
-    use axum_test::TestServer;
+    use tower::ServiceExt as _;
+
+    /// The application under test. Each request goes to a clone of the router,
+    /// so every request in one test shares the same stores and state.
+    struct TestApp(Router);
+
+    /// Status, headers and body of a response.
+    struct Reply {
+        status: StatusCode,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    }
+
+    impl TestApp {
+        async fn send(&self, request: axum::http::Request<Body>) -> Reply {
+            let response = self.0.clone().oneshot(request).await.unwrap();
+            let (parts, body) = response.into_parts();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            Reply {
+                status: parts.status,
+                headers: parts.headers,
+                body,
+            }
+        }
+
+        async fn get(&self, uri: &str) -> Reply {
+            let request = axum::http::Request::get(uri).body(Body::empty()).unwrap();
+            self.send(request).await
+        }
+
+        async fn get_with_authorization(&self, uri: &str, value: &str) -> Reply {
+            let request = axum::http::Request::get(uri)
+                .header(header::AUTHORIZATION, value)
+                .body(Body::empty())
+                .unwrap();
+            self.send(request).await
+        }
+
+        async fn post_json(&self, uri: &str, value: &serde_json::Value) -> Reply {
+            let request = axum::http::Request::post(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(value).unwrap()))
+                .unwrap();
+            self.send(request).await
+        }
+
+        async fn post_form(&self, uri: &str, value: &serde_json::Value) -> Reply {
+            let request = axum::http::Request::post(uri)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(serde_urlencoded::to_string(value).unwrap()))
+                .unwrap();
+            self.send(request).await
+        }
+    }
+
+    impl Reply {
+        #[track_caller]
+        fn assert_status_ok(&self) {
+            self.assert_status(StatusCode::OK);
+        }
+
+        #[track_caller]
+        fn assert_status(&self, expected: StatusCode) {
+            assert_eq!(
+                self.status,
+                expected,
+                "unexpected status, body: {}",
+                self.text()
+            );
+        }
+
+        #[track_caller]
+        fn assert_text(&self, expected: &str) {
+            assert_eq!(self.text(), expected);
+        }
+
+        #[track_caller]
+        fn text(&self) -> String {
+            String::from_utf8(self.body.to_vec()).unwrap()
+        }
+
+        #[track_caller]
+        fn json<T: serde::de::DeserializeOwned>(&self) -> T {
+            serde_json::from_slice(&self.body).unwrap()
+        }
+
+        #[track_caller]
+        fn header(&self, name: &str) -> &axum::http::HeaderValue {
+            self.headers.get(name).unwrap()
+        }
+    }
 
     fn test_config(dir: &std::path::Path) -> OAuthConfig {
         OAuthConfig::with_defaults(
@@ -2621,7 +2712,7 @@ mod tests {
     #[tokio::test]
     async fn test_health_endpoint() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server.get("/health").await;
         resp.assert_status_ok();
@@ -2631,7 +2722,7 @@ mod tests {
     #[tokio::test]
     async fn test_protected_resource_metadata() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server.get("/.well-known/oauth-protected-resource").await;
         resp.assert_status_ok();
@@ -2646,7 +2737,7 @@ mod tests {
     #[tokio::test]
     async fn test_authorization_server_metadata() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server.get("/.well-known/oauth-authorization-server").await;
         resp.assert_status_ok();
@@ -2668,7 +2759,7 @@ mod tests {
     #[tokio::test]
     async fn test_protected_route_requires_auth() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server.get("/mcp").await;
         resp.assert_status(StatusCode::UNAUTHORIZED);
@@ -2680,16 +2771,10 @@ mod tests {
     #[tokio::test]
     async fn test_protected_route_invalid_token() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server
-            .get("/mcp")
-            .add_header(
-                header::AUTHORIZATION,
-                "Bearer invalid-token"
-                    .parse::<axum::http::HeaderValue>()
-                    .unwrap(),
-            )
+            .get_with_authorization("/mcp", "Bearer invalid-token")
             .await;
         resp.assert_status(StatusCode::UNAUTHORIZED);
     }
@@ -2697,18 +2782,20 @@ mod tests {
     #[tokio::test]
     async fn test_token_invalid_client() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server
-            .post("/token")
-            .form(&serde_json::json!({
-                "grant_type": "authorization_code",
-                "client_id": "wrong",
-                "client_secret": "wrong",
-                "code": "abc",
-                "redirect_uri": "https://example.com",
-                "code_verifier": "x"
-            }))
+            .post_form(
+                "/token",
+                &serde_json::json!({
+                    "grant_type": "authorization_code",
+                    "client_id": "wrong",
+                    "client_secret": "wrong",
+                    "code": "abc",
+                    "redirect_uri": "https://example.com",
+                    "code_verifier": "x"
+                }),
+            )
             .await;
         resp.assert_status(StatusCode::UNAUTHORIZED);
         let body: serde_json::Value = resp.json();
@@ -2718,15 +2805,17 @@ mod tests {
     #[tokio::test]
     async fn test_token_unsupported_grant_type() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server
-            .post("/token")
-            .form(&serde_json::json!({
-                "grant_type": "client_credentials",
-                "client_id": "test-client-id",
-                "client_secret": "test-client-secret"
-            }))
+            .post_form(
+                "/token",
+                &serde_json::json!({
+                    "grant_type": "client_credentials",
+                    "client_id": "test-client-id",
+                    "client_secret": "test-client-secret"
+                }),
+            )
             .await;
         resp.assert_status(StatusCode::BAD_REQUEST);
         let body: serde_json::Value = resp.json();
@@ -2736,7 +2825,7 @@ mod tests {
     #[tokio::test]
     async fn test_authorize_missing_params() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         // Missing response_type
         let resp = server.get("/authorize").await;
@@ -2746,7 +2835,7 @@ mod tests {
     #[tokio::test]
     async fn test_authorize_invalid_response_type() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server
             .get("/authorize?response_type=token&client_id=test-client-id&redirect_uri=https://claude.ai/api/mcp/auth_callback&code_challenge=abc&code_challenge_method=S256")
@@ -2757,7 +2846,7 @@ mod tests {
     #[tokio::test]
     async fn test_authorize_unknown_client() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server
             .get("/authorize?response_type=code&client_id=unknown&redirect_uri=https://claude.ai/api/mcp/auth_callback&code_challenge=abc&code_challenge_method=S256")
@@ -2768,7 +2857,7 @@ mod tests {
     #[tokio::test]
     async fn test_authorize_disallowed_redirect_uri() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server
             .get("/authorize?response_type=code&client_id=test-client-id&redirect_uri=https://evil.com/callback&code_challenge=abc&code_challenge_method=S256")
@@ -2779,7 +2868,7 @@ mod tests {
     #[tokio::test]
     async fn test_authorize_wrong_code_challenge_method() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server
             .get("/authorize?response_type=code&client_id=test-client-id&redirect_uri=https://claude.ai/api/mcp/auth_callback&code_challenge=abc&code_challenge_method=plain")
@@ -2790,7 +2879,7 @@ mod tests {
     #[tokio::test]
     async fn test_authorize_valid_params_shows_setup_page() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         // No passkeys registered, so should show setup page
         let resp = server
@@ -2809,11 +2898,10 @@ mod tests {
     #[tokio::test]
     async fn test_passkey_register_without_setup_token() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server
-            .post("/passkey/register/start")
-            .json(&serde_json::json!({}))
+            .post_json("/passkey/register/start", &serde_json::json!({}))
             .await;
         resp.assert_status(StatusCode::FORBIDDEN);
         let body: serde_json::Value = resp.json();
@@ -2823,11 +2911,13 @@ mod tests {
     #[tokio::test]
     async fn test_passkey_register_wrong_setup_token() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server
-            .post("/passkey/register/start")
-            .json(&serde_json::json!({ "setup_token": "wrong-token" }))
+            .post_json(
+                "/passkey/register/start",
+                &serde_json::json!({ "setup_token": "wrong-token" }),
+            )
             .await;
         resp.assert_status(StatusCode::FORBIDDEN);
         let body: serde_json::Value = resp.json();
@@ -2837,11 +2927,13 @@ mod tests {
     #[tokio::test]
     async fn test_passkey_register_valid_setup_token() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server
-            .post("/passkey/register/start")
-            .json(&serde_json::json!({ "setup_token": "setup-token-123" }))
+            .post_json(
+                "/passkey/register/start",
+                &serde_json::json!({ "setup_token": "setup-token-123" }),
+            )
             .await;
         resp.assert_status_ok();
         let body: serde_json::Value = resp.json();
@@ -2852,17 +2944,19 @@ mod tests {
     #[tokio::test]
     async fn test_register_client_first_time() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server
-            .post("/register")
-            .json(&serde_json::json!({
-                "client_name": "My Client",
-                "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
-                "grant_types": ["authorization_code"],
-                "response_types": ["code"],
-                "token_endpoint_auth_method": "client_secret_post"
-            }))
+            .post_json(
+                "/register",
+                &serde_json::json!({
+                    "client_name": "My Client",
+                    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+                    "grant_types": ["authorization_code"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": "client_secret_post"
+                }),
+            )
             .await;
         resp.assert_status_ok();
         let body: serde_json::Value = resp.json();
@@ -2874,23 +2968,27 @@ mod tests {
     #[tokio::test]
     async fn test_register_client_locks_after_first() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         // First registration succeeds
         let resp = server
-            .post("/register")
-            .json(&serde_json::json!({
-                "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
-            }))
+            .post_json(
+                "/register",
+                &serde_json::json!({
+                    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
+                }),
+            )
             .await;
         resp.assert_status_ok();
 
         // Second registration is locked
         let resp = server
-            .post("/register")
-            .json(&serde_json::json!({
-                "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
-            }))
+            .post_json(
+                "/register",
+                &serde_json::json!({
+                    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
+                }),
+            )
             .await;
         resp.assert_status(StatusCode::FORBIDDEN);
         let body: serde_json::Value = resp.json();
@@ -2900,13 +2998,15 @@ mod tests {
     #[tokio::test]
     async fn test_register_client_invalid_redirect_uri() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server
-            .post("/register")
-            .json(&serde_json::json!({
-                "redirect_uris": ["https://evil.com/callback"]
-            }))
+            .post_json(
+                "/register",
+                &serde_json::json!({
+                    "redirect_uris": ["https://evil.com/callback"]
+                }),
+            )
             .await;
         resp.assert_status(StatusCode::BAD_REQUEST);
         let body: serde_json::Value = resp.json();
@@ -2916,7 +3016,7 @@ mod tests {
     #[tokio::test]
     async fn test_security_headers_present() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server.get("/health").await;
         resp.assert_status_ok();
@@ -2946,18 +3046,20 @@ mod tests {
     #[tokio::test]
     async fn test_pkce_code_verifier_too_short() {
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::new(build_test_app(dir.path()));
+        let server = TestApp(build_test_app(dir.path()));
 
         let resp = server
-            .post("/token")
-            .form(&serde_json::json!({
-                "grant_type": "authorization_code",
-                "client_id": "test-client-id",
-                "client_secret": "test-client-secret",
-                "code": "abc",
-                "redirect_uri": "https://example.com",
-                "code_verifier": "tooshort"
-            }))
+            .post_form(
+                "/token",
+                &serde_json::json!({
+                    "grant_type": "authorization_code",
+                    "client_id": "test-client-id",
+                    "client_secret": "test-client-secret",
+                    "code": "abc",
+                    "redirect_uri": "https://example.com",
+                    "code_verifier": "tooshort"
+                }),
+            )
             .await;
         resp.assert_status(StatusCode::BAD_REQUEST);
         let body: serde_json::Value = resp.json();
@@ -3076,13 +3178,15 @@ mod tests {
         .add_redirect_uri("https://custom.example.com/callback")
         .build()
         .unwrap();
-        let server = TestServer::new(build_test_app_with_config(config));
+        let server = TestApp(build_test_app_with_config(config));
 
         let resp = server
-            .post("/register")
-            .json(&serde_json::json!({
-                "redirect_uris": ["https://custom.example.com/callback"]
-            }))
+            .post_json(
+                "/register",
+                &serde_json::json!({
+                    "redirect_uris": ["https://custom.example.com/callback"]
+                }),
+            )
             .await;
         resp.assert_status_ok();
     }
@@ -3101,13 +3205,15 @@ mod tests {
         .allowed_redirect_uris(vec!["https://custom.example.com/callback".to_owned()])
         .build()
         .unwrap();
-        let server = TestServer::new(build_test_app_with_config(config));
+        let server = TestApp(build_test_app_with_config(config));
 
         let resp = server
-            .post("/register")
-            .json(&serde_json::json!({
-                "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
-            }))
+            .post_json(
+                "/register",
+                &serde_json::json!({
+                    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
+                }),
+            )
             .await;
         resp.assert_status(StatusCode::BAD_REQUEST);
     }
@@ -3126,7 +3232,7 @@ mod tests {
         .scopes(vec!["read".to_owned(), "write".to_owned()])
         .build()
         .unwrap();
-        let server = TestServer::new(build_test_app_with_config(config));
+        let server = TestApp(build_test_app_with_config(config));
 
         let resp = server.get("/.well-known/oauth-authorization-server").await;
         resp.assert_status_ok();
@@ -3154,13 +3260,15 @@ mod tests {
         .max_registered_clients(Some(2))
         .build()
         .unwrap();
-        let server = TestServer::new(build_test_app_with_config(config));
+        let server = TestApp(build_test_app_with_config(config));
 
         server
-            .post("/register")
-            .json(&serde_json::json!({
-                "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
-            }))
+            .post_json(
+                "/register",
+                &serde_json::json!({
+                    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
+                }),
+            )
             .await
             .assert_status_ok();
 
@@ -3190,13 +3298,15 @@ mod tests {
         .max_registered_clients(Some(1))
         .build()
         .unwrap();
-        let server = TestServer::new(build_test_app_with_config(config));
+        let server = TestApp(build_test_app_with_config(config));
 
         server
-            .post("/register")
-            .json(&serde_json::json!({
-                "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
-            }))
+            .post_json(
+                "/register",
+                &serde_json::json!({
+                    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
+                }),
+            )
             .await
             .assert_status_ok();
 
@@ -3225,14 +3335,16 @@ mod tests {
         .max_registered_clients(None)
         .build()
         .unwrap();
-        let server = TestServer::new(build_test_app_with_config(config));
+        let server = TestApp(build_test_app_with_config(config));
 
         for _ in 0..3 {
             server
-                .post("/register")
-                .json(&serde_json::json!({
-                    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
-                }))
+                .post_json(
+                    "/register",
+                    &serde_json::json!({
+                        "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
+                    }),
+                )
                 .await
                 .assert_status_ok();
         }
@@ -3259,23 +3371,27 @@ mod tests {
         .max_registered_clients(Some(2))
         .build()
         .unwrap();
-        let server = TestServer::new(build_test_app_with_config(config));
+        let server = TestApp(build_test_app_with_config(config));
 
         for _ in 0..2 {
             let resp = server
-                .post("/register")
-                .json(&serde_json::json!({
-                    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
-                }))
+                .post_json(
+                    "/register",
+                    &serde_json::json!({
+                        "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
+                    }),
+                )
                 .await;
             resp.assert_status_ok();
         }
 
         let resp = server
-            .post("/register")
-            .json(&serde_json::json!({
-                "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
-            }))
+            .post_json(
+                "/register",
+                &serde_json::json!({
+                    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
+                }),
+            )
             .await;
         resp.assert_status(StatusCode::FORBIDDEN);
         let body: serde_json::Value = resp.json();

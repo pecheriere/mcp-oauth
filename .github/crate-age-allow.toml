@@ -3,3 +3,8 @@
 # One entry per crate version, each with a reason naming the advisory the release
 # fixes (RUSTSEC-... or GHSA-...). An entry whose version is no longer in Cargo.lock fails the
 # check: remove it when the crate is updated.
+
+[[allow]]
+name = "serde_json"
+version = "1.0.157"
+reason = "Oldest release fixing RUSTSEC-2026-0649 and RUSTSEC-2026-0650."
