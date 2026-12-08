@@ -2231,10 +2231,12 @@ mod tests {
     }
 
     impl Reply {
+        #[track_caller]
         fn assert_status_ok(&self) {
             self.assert_status(StatusCode::OK);
         }
 
+        #[track_caller]
         fn assert_status(&self, expected: StatusCode) {
             assert_eq!(
                 self.status,
@@ -2244,18 +2246,22 @@ mod tests {
             );
         }
 
+        #[track_caller]
         fn assert_text(&self, expected: &str) {
             assert_eq!(self.text(), expected);
         }
 
+        #[track_caller]
         fn text(&self) -> String {
             String::from_utf8(self.body.to_vec()).unwrap()
         }
 
+        #[track_caller]
         fn json<T: serde::de::DeserializeOwned>(&self) -> T {
             serde_json::from_slice(&self.body).unwrap()
         }
 
+        #[track_caller]
         fn header(&self, name: &str) -> &axum::http::HeaderValue {
             self.headers.get(name).unwrap()
         }
