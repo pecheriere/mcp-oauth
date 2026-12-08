@@ -26,6 +26,8 @@ python3 -I .github/scripts/crate_age.py --base main
 uvx zizmor@1.31.1 .   # when a workflow or the Dependabot config changes
 ```
 
+When `.github/scripts` changes, CI also runs `ruff check .github/scripts`, `ruff format --check .github/scripts` (ruff pinned in `.github/requirements-lint.txt`) and `python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'`.
+
 The toolchain is pinned in `rust-toolchain.toml`. The lints (`unsafe_code = "forbid"`, clippy `unwrap_used` and `expect_used` denied) live in `Cargo.toml`.
 
 ## Design constraints
@@ -44,17 +46,17 @@ The toolchain is pinned in `rust-toolchain.toml`. The lints (`unsafe_code = "for
 
 Behaviour with logic gets tests, and a bug fix starts with a failing regression test. There is no coverage target.
 
-- Store-level tests exercise the store traits; HTTP-level tests exercise the router. New tests go in a separate test module file, not into `src/lib.rs` or `src/store/json_file.rs`, which are already past the file-size limit.
-- Test behaviour at the public API: assert on observable outcomes (return values, HTTP status codes, persisted state), not on which function was called.
+- Store-level tests exercise the store traits; HTTP-level tests exercise the router. Tests live in the inline `mod tests` of the file they cover, where the shared helpers are (`src/lib.rs` for HTTP-level, `src/store/json_file.rs` for store-level). `src/lib.rs` is due to be split and its tests moved to their own files (bead `mo-wci`), so until then add to the existing module instead of starting a second set of helpers.
+- Test behaviour at the public API: assert on observable outcomes (return values, HTTP status codes, state changes), not on which function was called.
 - A test must be able to fail: if you cannot describe a realistic code change that would break it, delete it. No tautologies (asserting that a value you just constructed has the fields you set).
-- Name tests for the scenario and outcome (`test_refresh_token_wrong_client_id_preserves_token`, not `test_refresh_token_3`). A flow test (store, retrieve, reload, verify persisted) may assert each step of one behaviour; prefer it to several trivial tests.
+- Name tests for the scenario and outcome (`test_try_register_client_does_not_clobber_existing_id`, not `test_refresh_token_3`). A flow test (store, retrieve, reload, verify persisted) may assert each step of one behaviour; prefer it to several trivial tests.
 
 ### Design for testability
 
 - **Inject dependencies via traits**: this is why the three store traits exist.
 - **Accept time as a parameter** where deterministic behavior matters (e.g. `cleanup_expired_tokens(now: u64)`). Do not call `now_epoch()` deep inside a call chain if the caller could pass the value.
 - **Prefer pure functions**: separate validation logic from I/O so it can be tested without a running server.
-- **Atomic operations for check-then-act**: if a check and a mutation must happen together, make it a single trait method (e.g. `register_client_if_none`, `add_passkey_if_none`) to prevent TOCTOU races and make the atomicity testable.
+- **Atomic operations for check-then-act**: if a check and a mutation must happen together, make it a single trait method (e.g. `try_register_client`, `add_passkey_if_none`) to prevent TOCTOU races and make the atomicity testable.
 - **Use `saturating_sub`** for all timestamp arithmetic: never bare subtraction on `u64` timestamps.
 
 ## Contributing
